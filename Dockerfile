@@ -75,7 +75,8 @@ RUN pip install --no-cache-dir \
       'numpy<2.0' \
       'pandas>=2.0,<3.0' \
       'scipy>=1.10' \
-      'anndata>=0.10,<0.11' \
+      'anndata>=0.12,<0.13' \
+      'h5py>=3.0' \
       'scanpy>=1.10,<2.0' \
       'leidenalg>=0.10,<0.11' \
       'louvain>=0.8,<0.9' \
@@ -88,6 +89,7 @@ RUN pip install --no-cache-dir \
 COPY entrypoint.sh /entrypoint.sh
 COPY run_alignment.py /opt/gpl-wrapper/run_alignment.py
 COPY run_clustering.py /opt/gpl-wrapper/run_clustering.py
+COPY run_genome_build.py /opt/gpl-wrapper/run_genome_build.py
 COPY LICENSE /usr/share/haritica/LICENSE.notes
 COPY WRITTEN_OFFER.txt /usr/share/haritica/WRITTEN_OFFER.txt
 # Bake the canonical GPL-3.0 text into the repo (LICENSE.gpl-3.0.txt)
