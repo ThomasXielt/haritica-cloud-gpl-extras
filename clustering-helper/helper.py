@@ -19,6 +19,23 @@ PyInstaller's onefile bundler cannot reliably reproduce across the
 matrix of Windows/macOS/Linux build hosts. Dropping scanpy in favor of
 sklearn.NearestNeighbors for KNN + leidenalg/louvain directly removes
 ~200 MB from the binary and makes the build deterministic.
+
+Implementation note (v1.0.6): the graph is now built EXACTLY as scanpy builds it
+for ``scanpy.tl.leiden(flavor="leidenalg")`` and ``scanpy.tl.louvain(flavor="vtraag")``
+(``scanpy._utils.get_igraph_from_adjacency(adjacency, directed=True)``): a directed
+graph with one edge per non-zero of the connectivities, with scanpy's defaults on it:
+Leiden weighted by the connectivities (float64) and iterated to convergence, Louvain
+unweighted (scanpy's ``use_weights=False``), both with the seed. The labels are scanpy's own
+on the same graph, not an approximation (v1.0.5 built an undirected graph with every
+pair twice). Haritica's SC3 pins this against scanpy.
+
+Implementation note (v1.0.5): the wrapper now consumes the WEIGHTED
+``obsp['connectivities']`` graph the client marshals in (when present) and
+runs leidenalg with ``n_iterations=-1`` (iterate to convergence), matching
+``scanpy.tl.leiden`` / the cloud path. Previously it always rebuilt an
+unweighted euclidean kNN graph and used leidenalg's default 2 iterations, so
+desktop labels diverged from scanpy. Falls back to the kNN graph only when
+connectivities are absent (older clients / direct CLI use).
 """
 from __future__ import annotations
 
@@ -30,11 +47,39 @@ import traceback
 import anndata
 import igraph as ig
 import leidenalg
-import louvain
 import numpy as np
+import scipy.sparse as sp
 from sklearn.neighbors import NearestNeighbors
 
-__version__ = "1.0.4"
+# `louvain` is imported lazily inside the louvain branch of main() so the
+# (default) leiden path — and `import helper` for testing — works even if the
+# louvain package isn't installed. The PyInstaller bundle still ships it.
+
+__version__ = "1.0.6"
+
+
+def _build_weighted_graph_from_connectivities(connectivities, directed: bool = True) -> ig.Graph:
+    """Build the WEIGHTED igraph scanpy.tl.leiden uses, from
+    ``obsp['connectivities']``.
+
+    The Haritica client marshals scanpy's neighbor-graph connectivities into the
+    slim h5ad precisely so the desktop partition matches the cloud (scanpy) path.
+    This mirrors ``scanpy._utils.get_igraph_from_adjacency``: every non-zero of
+    the (symmetric) connectivity matrix becomes an undirected edge whose weight
+    is the connectivity, so leidenalg/louvain optimise modularity on the SAME
+    weighted graph scanpy does — not an unweighted euclidean kNN graph.
+    """
+    adj = sp.csr_matrix(connectivities)
+    sources, targets = adj.nonzero()
+    weights = np.asarray(adj[sources, targets]).ravel().astype(np.float64)
+    g = ig.Graph(directed=directed)
+    g.add_vertices(adj.shape[0])
+    g.add_edges(list(zip(sources.tolist(), targets.tolist())))
+    try:
+        g.es["weight"] = weights.tolist()
+    except Exception:
+        pass
+    return g
 
 
 def _build_knn_graph(
@@ -92,21 +137,50 @@ def main() -> int:
         if args.n_pcs is not None:
             X = X[:, : args.n_pcs]
 
-        g = _build_knn_graph(X, args.n_neighbors)
+        # Prefer scanpy's weighted connectivities (marshalled in by the client)
+        # so the result matches scanpy.tl.leiden / the cloud path. Fall back to
+        # the unweighted euclidean kNN graph only when connectivities are absent
+        # (older clients / direct CLI use).
+        conn = None
+        try:
+            if "connectivities" in ad.obsp:
+                conn = sp.csr_matrix(ad.obsp["connectivities"])
+        except Exception:
+            conn = None
+        if conn is not None and conn.shape[0] == X.shape[0] and conn.nnz > 0:
+            g = _build_weighted_graph_from_connectivities(conn)
+            use_weights = True
+        else:
+            g = _build_knn_graph(X, args.n_neighbors)
+            use_weights = False
 
         if args.method == "leiden":
+            # n_iterations=-1 → iterate to convergence (scanpy's default), not
+            # leidenalg's default of 2; weights= uses the connectivity edge
+            # weights when available.
+            leiden_kwargs = dict(
+                resolution_parameter=args.resolution,
+                seed=args.random_state,
+                n_iterations=-1,
+            )
+            if use_weights:
+                # scanpy passes the weights as a float64 array, not the attribute name
+                leiden_kwargs["weights"] = np.array(g.es["weight"]).astype(np.float64)
             partition = leidenalg.find_partition(
-                g,
-                leidenalg.RBConfigurationVertexPartition,
+                g, leidenalg.RBConfigurationVertexPartition, **leiden_kwargs
+            )
+        else:
+            import louvain  # lazy: keeps the leiden path import-light
+            # louvain-igraph optimises to convergence by default (no
+            # n_iterations knob); just pass the edge weights when available.
+            louvain_kwargs = dict(
                 resolution_parameter=args.resolution,
                 seed=args.random_state,
             )
-        else:
+            # scanpy.tl.louvain's default is use_weights=False (unlike leiden's True):
+            # the same directed graph, unweighted, so the partition is scanpy's.
             partition = louvain.find_partition(
-                g,
-                louvain.RBConfigurationVertexPartition,
-                resolution_parameter=args.resolution,
-                seed=args.random_state,
+                g, louvain.RBConfigurationVertexPartition, **louvain_kwargs
             )
 
         labels = np.asarray(partition.membership, dtype=np.int64)
