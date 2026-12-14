@@ -17,10 +17,15 @@ Input contract
   writer is the single source of truth for control/treatment grouping):
     {"paired": bool, "strandedness": "0"|"1"|"2"|null, "gtf_key": null,
      "hisat2_index_key": "genomes/{genome_id}/{index_basename}",
-     "samples": [ {"sample_id": str, "group": "control"|"treatment",
-                   "r1_key": "<s3 key>", "r2_key": "<s3 key>"|null}, ...]}
+     "samples": [ {"sample_id": str, "group": "control"|"treatment"|"sample",
+                   "r1_key": "<s3 key>"|null, "r2_key": "<s3 key>"|null,
+                   "r1_lane_keys": ["<s3 key>", ...], "r2_lane_keys": [...]}, ...]}
   Each sample's r1_key/r2_key are mapped to its downloaded local file by
-  basename — one BAM per sample, NO replicate merging. When "samples" is
+  key — one BAM per sample, NO replicate merging. A sample sequenced on
+  more than one lane carries its lanes' keys instead (r1_lane_keys /
+  r2_lane_keys, in lane order, r1_key/r2_key null): they are joined into
+  one file per read here, after download. "sample" is FASTQ-to-BAM's group
+  (every card is its own BAM, no control/treatment). When "samples" is
   absent/empty the legacy flat-list stem-inference path is used as a
   back-compat fallback.
 
@@ -42,7 +47,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -95,6 +102,41 @@ def _download_keys(s3, bucket: str, keys: Iterable[str], dest: Path) -> Dict[str
         taken.add(local)
         local_of[key] = local
     return local_of
+
+
+#: The groups a sample may name: DE and the others' two, and FASTQ-to-BAM's one (each card its
+#: own BAM; its writer said "sample", which this runner refused: every cloud FASTQ-to-BAM job
+#: stopped here, PLAT's finding 4, 2026-12-14).
+GROUPS = ("control", "treatment", "sample")
+
+
+def _join_lanes(lanes: List[Path], dest: Path, drop: Iterable[Path] = ()) -> Path:
+    """One FASTQ of a sample's lanes of one read, in the order given (the writer's lane order):
+    gzip members join as they are, as plain text does. Lanes mixing the two can't be joined byte
+    for byte and are refused (exit 2). Each lane in `drop` is removed once copied (the GPL stage's
+    disk holds the inputs once). PLAT's lane finding, 2026-12-14: lanes were joined at submit,
+    where a key is no file."""
+    gz = []
+    for lane in lanes:
+        with open(lane, "rb") as head:
+            gz.append(head.read(2) == b"\x1f\x8b")
+    if len(set(gz)) > 1:
+        print(
+            f"[run_alignment] ERROR: the lanes {[lane.name for lane in lanes]} mix gzipped and "
+            "plain FASTQ; they can't be joined into one file"
+        )
+        sys.exit(2)
+    out = dest.with_name(dest.name + (".fastq.gz" if gz[0] else ".fastq"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    dropped = set(drop)
+    with open(out, "wb") as joined:
+        for lane in lanes:
+            with open(lane, "rb") as src:
+                shutil.copyfileobj(src, joined, 1 << 20)
+            if lane in dropped:
+                lane.unlink(missing_ok=True)
+    print(f"[run_alignment] joined {len(lanes)} lanes -> {out.name}")
+    return out
 
 
 def _upload_dir(s3, dest_bucket: str, dest_prefix: str, source: Path) -> List[str]:
@@ -358,6 +400,27 @@ def main() -> int:
                 sys.exit(2)
             return local
 
+        # A lane's download is removed once joined unless its key is named anywhere else too.
+        named: Dict[str, int] = {}
+        for entry in samples:
+            for mate in ("r1", "r2"):
+                for key in [entry.get(f"{mate}_key"), *(entry.get(f"{mate}_lane_keys") or [])]:
+                    if key:
+                        named[key] = named.get(key, 0) + 1
+
+        def _reads_of(entry: dict, mate: str, sample_id: str) -> Path | None:
+            """The sample's file of one read: its key's download, or its lanes' downloads joined."""
+            lane_keys = entry.get(f"{mate}_lane_keys") or []
+            if not lane_keys:
+                return _resolve(entry.get(f"{mate}_key"))
+            lanes = [_resolve(key) for key in lane_keys]
+            safe = re.sub(r"[^A-Za-z0-9._-]", "_", sample_id)
+            return _join_lanes(
+                lanes,
+                work / "lanes" / f"{safe}_{mate.upper()}",
+                drop=[lane for key, lane in zip(lane_keys, lanes) if named.get(key) == 1],
+            )
+
         seen_ids: set[str] = set()
         for entry in samples:
             sample_id = str(entry.get("sample_id") or "").strip()
@@ -369,18 +432,18 @@ def main() -> int:
                 print(f"[run_alignment] ERROR: duplicate sample_id {sample_id!r}")
                 return 2
             seen_ids.add(sample_id)
-            if group not in ("control", "treatment"):
+            if group not in GROUPS:
                 print(
                     f"[run_alignment] ERROR: sample {sample_id!r} has invalid group "
-                    f"{group!r} (expected 'control' or 'treatment')"
+                    f"{group!r} (expected one of {', '.join(GROUPS)})"
                 )
                 return 2
-            r1 = _resolve(entry.get("r1_key"))
+            r1 = _reads_of(entry, "r1", sample_id)
             if r1 is None:
                 print(f"[run_alignment] ERROR: sample {sample_id!r} has no r1_key")
                 return 2
-            # Single-end when r2_key is null/absent; paired otherwise.
-            r2 = _resolve(entry.get("r2_key")) if entry.get("r2_key") else None
+            # Single-end when r2_key / r2_lane_keys are null/absent; paired otherwise.
+            r2 = _reads_of(entry, "r2", sample_id)
             print(
                 f"[run_alignment] aligning sample={sample_id} group={group} "
                 f"r1={r1.name}" + (f" r2={r2.name}" if r2 else " (single-end)")
