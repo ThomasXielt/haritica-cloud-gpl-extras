@@ -206,7 +206,12 @@ def main() -> int:
         print(f"[run_clustering] ERROR: unknown clustering method '{method}' (expected leiden|louvain)")
         return 2
     n_neighbors = int(tool_params.get("n_neighbors", 15))
-    random_state = int(tool_params.get("random_state", 0))
+    # The session's seed for the graph and the clusterer, as the desktop: 42 when none came (it was
+    # 0). n_pcs: the PCs the session selected; the graph is built from those, never from every PC
+    # the uploaded h5ad carries (the desktop's sc.pp.neighbors(n_pcs=n_pcs_selected)).
+    random_state = int(tool_params.get("random_state", 42))
+    n_pcs = tool_params.get("n_pcs")
+    n_pcs = int(n_pcs) if n_pcs else None
     use_rep = tool_params.get("use_rep", "X_pca")
 
     # Cluster at EVERY requested resolution so the stage-2 gallery shows distinct
@@ -229,8 +234,16 @@ def main() -> int:
     print(f"[run_clustering] loading embedding ({h5ad_local}, use_rep={use_rep})")
     ad = _load_embedding(str(h5ad_local), use_rep)
 
-    print(f"[run_clustering] computing neighbors (n_neighbors={n_neighbors}, use_rep={use_rep})")
-    sc.pp.neighbors(ad, n_neighbors=n_neighbors, use_rep=use_rep)
+    if n_pcs is not None and use_rep in ad.obsm:
+        # clamped to the PCs there are, as the desktop's reprocess finish clamps it
+        n_pcs = min(n_pcs, int(ad.obsm[use_rep].shape[1]))
+    print(
+        f"[run_clustering] computing neighbors (n_neighbors={n_neighbors}, n_pcs={n_pcs}, "
+        f"use_rep={use_rep}, random_state={random_state})"
+    )
+    sc.pp.neighbors(
+        ad, n_neighbors=n_neighbors, n_pcs=n_pcs, use_rep=use_rep, random_state=random_state
+    )
 
     # Community detection is cheap once the kNN graph exists, so loop all
     # resolutions on the one graph. Column `cluster_res{i}` per resolution index;

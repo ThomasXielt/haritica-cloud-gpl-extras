@@ -46,8 +46,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # file-share (genome-idx.s3.amazonaws.com 404s on Linux x86_64); mirroring
 # it onto a GitHub release removes that fragile build-time dependency.
 # ---------------------------------------------------------------------------
+# Binary integrity: SHA256 pinned in binaries/CHECKSUMS.cloud.txt (main repo).
+# A tampered mirror artifact fails `sha256sum -c -` and aborts the build.
 RUN curl -fsSL "https://github.com/ThomasXielt/haritica-cloud-gpl-extras/releases/download/hisat2-v2.2.1/hisat2-2.2.1-Linux_x86_64.zip" \
       -o /tmp/hisat2.zip \
+    && echo "ae53af930729787a126944f7db34d4065c06f589c4fb05f4cfa9a348cacd5cb4  /tmp/hisat2.zip" | sha256sum -c - \
     && unzip -q /tmp/hisat2.zip -d /opt/ \
     && ln -sf /opt/hisat2-2.2.1/hisat2 /usr/local/bin/hisat2 \
     && ln -sf /opt/hisat2-2.2.1/hisat2-align-s /usr/local/bin/hisat2-align-s \
@@ -59,8 +62,12 @@ RUN curl -fsSL "https://github.com/ThomasXielt/haritica-cloud-gpl-extras/release
 # ---------------------------------------------------------------------------
 # subread v2.0.6 (GPL-3) — provides featureCounts for gene-level counting
 # ---------------------------------------------------------------------------
+# Binary integrity: SHA256 pinned in binaries/CHECKSUMS.cloud.txt. The
+# SourceForge /download URL redirects to a CDN mirror; the digest is of the
+# final extracted tar.gz (confirmed to extract subread-2.0.6-Linux-x86_64/).
 RUN curl -fsSL https://sourceforge.net/projects/subread/files/subread-2.0.6/subread-2.0.6-Linux-x86_64.tar.gz/download \
       -o /tmp/subread.tar.gz \
+    && echo "3d64f33b9c72dbb2e8a368c5b2401ce12232e84bd6a677a257549dd52d6cbd14  /tmp/subread.tar.gz" | sha256sum -c - \
     && tar xzf /tmp/subread.tar.gz -C /opt/ \
     && ln -s /opt/subread-2.0.6-Linux-x86_64/bin/featureCounts /usr/local/bin/featureCounts \
     && ln -s /opt/subread-2.0.6-Linux-x86_64/bin/subjunc /usr/local/bin/subjunc \
@@ -86,6 +93,10 @@ RUN pip install --no-cache-dir \
 # ---------------------------------------------------------------------------
 # Stage 3: Wrapper + license artifacts
 # ---------------------------------------------------------------------------
+# NOTE: This standalone public repo builds with its own repo root as context,
+# so the COPY paths name the files directly. The main Haritica repo builds the
+# same Dockerfile from its own root, where these files live under `gpl-extras/`,
+# with the COPY paths prefixed accordingly; everything else is identical.
 COPY entrypoint.sh /entrypoint.sh
 COPY run_alignment.py /opt/gpl-wrapper/run_alignment.py
 COPY run_clustering.py /opt/gpl-wrapper/run_clustering.py
@@ -99,6 +110,24 @@ COPY WRITTEN_OFFER.txt /usr/share/haritica/WRITTEN_OFFER.txt
 # (35149 bytes, 674 lines, fetched 2026-05-03).
 COPY LICENSE.gpl-3.0.txt /usr/share/haritica/LICENSE
 RUN chmod +x /entrypoint.sh
+
+# ---------------------------------------------------------------------------
+# Non-root runtime user (mirrors server/Dockerfile.cloud's `haritica` user).
+#
+# The entrypoint only (a) reads S3 inputs, (b) runs the GPL tools
+# (hisat2 / featureCounts / leidenalg / louvain) as subprocesses, and
+# (c) writes outputs to $HARITICA_WORK_DIR + S3 — none of which needs root:
+#   * $HARITICA_WORK_DIR is the host NVMe scratch mount, which the BatchStack
+#     launch template formats and `chmod 1777`s (sticky world-writable, like
+#     /tmp), so a non-root container user can write to it. See
+#     infra/lib/stacks/batch-stack.ts (GP3_SCRATCH_SCRIPT / nvme mount).
+#   * The wrappers chdir/mkdir only under $HARITICA_WORK_DIR (run_alignment.py /
+#     run_clustering.py / run_genome_build.py); they touch no system paths.
+# The tool dirs the wrapper resolves (/opt/gpl-wrapper, /opt/hisat2-2.2.1,
+# /opt/subread-2.0.6-Linux-x86_64) live under /opt, so hand /opt to the user.
+RUN useradd -m -s /bin/bash haritica \
+    && chown -R haritica:haritica /opt
+USER haritica
 
 # Default working dir matches what the BatchStack mounts via the `nvme` volume
 # (sourcePath /mnt/nvme on the EC2 host). The job definition sets

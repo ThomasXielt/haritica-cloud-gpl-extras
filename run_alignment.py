@@ -46,7 +46,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Iterable, List
+from typing import Dict, Iterable, List
 from urllib.parse import urlparse
 
 import boto3
@@ -73,16 +73,28 @@ def _run(cmd: List[str], *, cwd: Path | None = None) -> None:
     subprocess.run(cmd, check=True, cwd=cwd)
 
 
-def _download_keys(s3, bucket: str, keys: Iterable[str], dest: Path) -> List[Path]:
-    out_paths: List[Path] = []
+def _download_keys(s3, bucket: str, keys: Iterable[str], dest: Path) -> Dict[str, Path]:
+    """Each key to a local file of its own, by key. Keys were saved as ``dest/<file name>`` and
+    found again by file name, so two samples' ``runA/R1.fastq.gz`` and ``runB/R1.fastq.gz``
+    became one file and both samples were aligned from it (a443's (8) sibling, 2026-12-14). The
+    first keeps ``dest/<name>``; another key of that name goes to ``dest/<n>/<name>``; one key
+    listed twice is one file."""
+    local_of: Dict[str, Path] = {}
+    taken = set()
     for key in keys:
-        if not key:
+        if not key or key in local_of:
             continue
-        local = dest / Path(key).name
+        name = Path(key).name
+        local, n = dest / name, 1
+        while local in taken:
+            n += 1
+            local = dest / str(n) / name
+        local.parent.mkdir(parents=True, exist_ok=True)
         print(f"[run_alignment] downloading s3://{bucket}/{key} -> {local}")
         s3.download_file(bucket, key, str(local))
-        out_paths.append(local)
-    return out_paths
+        taken.add(local)
+        local_of[key] = local
+    return local_of
 
 
 def _upload_dir(s3, dest_bucket: str, dest_prefix: str, source: Path) -> List[str]:
@@ -247,7 +259,8 @@ def main() -> int:
     s3 = boto3.client("s3")
 
     # ----- Download FASTQ files -----
-    fastq_paths = _download_keys(s3, input_bucket, input_keys, fastq_dir)
+    local_of = _download_keys(s3, input_bucket, input_keys, fastq_dir)
+    fastq_paths = [local_of[k] for k in input_keys if k]
     if not fastq_paths:
         print("[run_alignment] ERROR: no FASTQ files to align")
         return 2
@@ -330,19 +343,17 @@ def main() -> int:
         # ---- Preferred path: explicit `samples` array from the writer ----
         # The writer is the single source of truth for control/treatment.
         # Map each sample's r1_key/r2_key onto its downloaded local file by
-        # basename. One BAM per sample, NO replicate merging.
-        by_basename = {p.name: p for p in fastq_paths}
-
+        # key (never by file name: two samples' R1.fastq.gz are two files). One
+        # BAM per sample, NO replicate merging.
         def _resolve(key: str | None) -> Path | None:
             if not key:
                 return None
-            local = by_basename.get(Path(key).name)
+            local = local_of.get(key)
             if local is None:
                 # A wrong split = silently inverted DE results — fail loud.
                 print(
-                    f"[run_alignment] ERROR: FASTQ key {key!r} (basename "
-                    f"{Path(key).name!r}) was not among the downloaded inputs "
-                    f"{sorted(by_basename)}"
+                    f"[run_alignment] ERROR: FASTQ key {key!r} was not among the downloaded "
+                    f"inputs {sorted(local_of)}"
                 )
                 sys.exit(2)
             return local
