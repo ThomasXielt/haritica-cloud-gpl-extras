@@ -10,7 +10,19 @@ name: Build & Release clustering-helper
 on:
   push:
     tags: ["clustering-helper-v*.*.*"]
-  workflow_dispatch: {}
+  # A re-run for a tag that already exists (e.g. a retired runner image cancelled some builds):
+  # builds the tag's own source and adds the assets to that tag's release. `platforms` limits it
+  # to the builds still missing, so an asset that already exists is never rebuilt (its sha256,
+  # pinned in the app, would change).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "An existing clustering-helper-vX.Y.Z tag to build"
+        required: true
+      platforms:
+        description: "all | macos | windows"
+        required: true
+        default: "all"
 
 # action-gh-release creates a Release, which needs contents:write. The default
 # GITHUB_TOKEN is read-only on many repos, so this must be explicit (otherwise
@@ -26,6 +38,8 @@ jobs:
         working-directory: clustering-helper
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Reject placeholder LICENSE (GPL-3 §6 — binary must ship real license)
         run: |
           if grep -q PLACEHOLDER LICENSE; then
@@ -33,25 +47,43 @@ jobs:
             exit 1
           fi
 
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        shell: bash
+        run: |
+          set -euo pipefail
+          win='{"os":"windows-latest","asset":"haritica-clustering-helper-x86_64-pc-windows-msvc"}'
+          # macos-14 images were retired by GitHub (2026-12): "configuration not supported".
+          arm='{"os":"macos-15","asset":"haritica-clustering-helper-aarch64-apple-darwin"}'
+          x86='{"os":"macos-15","asset":"haritica-clustering-helper-x86_64-apple-darwin","x86_darwin":true}'
+          case "${{ inputs.platforms || 'all' }}" in
+            macos) inc="[$arm,$x86]" ;;
+            windows) inc="[$win]" ;;
+            *) inc="[$win,$arm,$x86]" ;;
+          esac
+          echo "matrix={\"include\":$inc}" >> "$GITHUB_OUTPUT"
+
   build-native:
-    needs: pre-release-checks
+    needs: [pre-release-checks, plan]
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            asset: haritica-clustering-helper-x86_64-pc-windows-msvc
-          - os: macos-14            # Apple Silicon arm64 (native)
-            asset: haritica-clustering-helper-aarch64-apple-darwin
-          - os: macos-14            # x86_64 cross-built under Rosetta 2
-            asset: haritica-clustering-helper-x86_64-apple-darwin
-            x86_darwin: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    # The app's macOS floor is 12: anything built here targets it (macos-15's default would be
+    # 15); the assets' Mach-O minos values are checked against it before the app pins them.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
     defaults:
       run:
         working-directory: clustering-helper
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       # Native CPython for Windows + macOS arm64.
       - uses: actions/setup-python@v5
         if: ${{ ! matrix.x86_darwin }}
@@ -62,7 +94,7 @@ jobs:
         shell: bash
         run: echo "PYBIN=python" >> "$GITHUB_ENV"
       # GitHub's macos-13 (Intel) runners are deprecated and queue for hours, so
-      # the x86_64 macOS binary is cross-built on the always-available macos-14
+      # the x86_64 macOS binary is cross-built on the always-available macos-15
       # (arm64) runner: a standalone x86_64 CPython runs under Rosetta 2, so
       # PyInstaller emits an x86_64 Mach-O. (Validated locally on Apple Silicon.)
       - name: Set up x86_64 Python via Rosetta 2
@@ -165,7 +197,7 @@ jobs:
           cat "$ZIP.sha256"
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: |
             clustering-helper/out/${{ matrix.asset }}.zip
             clustering-helper/out/${{ matrix.asset }}.zip.sha256
