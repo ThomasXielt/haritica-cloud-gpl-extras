@@ -408,8 +408,10 @@ def main() -> int:
                     if key:
                         named[key] = named.get(key, 0) + 1
 
-        def _reads_of(entry: dict, mate: str, sample_id: str) -> Path | None:
-            """The sample's file of one read: its key's download, or its lanes' downloads joined."""
+        def _reads_of(entry: dict, mate: str, sample_id: str, index: int) -> Path | None:
+            """The sample's file of one read: its key's download, or its lanes' downloads joined
+            (in a folder of the sample's own, by its place in the list: two ids that read alike
+            once made safe never share a file)."""
             lane_keys = entry.get(f"{mate}_lane_keys") or []
             if not lane_keys:
                 return _resolve(entry.get(f"{mate}_key"))
@@ -417,12 +419,12 @@ def main() -> int:
             safe = re.sub(r"[^A-Za-z0-9._-]", "_", sample_id)
             return _join_lanes(
                 lanes,
-                work / "lanes" / f"{safe}_{mate.upper()}",
+                work / "lanes" / str(index) / f"{safe}_{mate.upper()}",
                 drop=[lane for key, lane in zip(lane_keys, lanes) if named.get(key) == 1],
             )
 
         seen_ids: set[str] = set()
-        for entry in samples:
+        for index, entry in enumerate(samples):
             sample_id = str(entry.get("sample_id") or "").strip()
             group = str(entry.get("group") or "").strip()
             if not sample_id:
@@ -438,12 +440,12 @@ def main() -> int:
                     f"{group!r} (expected one of {', '.join(GROUPS)})"
                 )
                 return 2
-            r1 = _reads_of(entry, "r1", sample_id)
+            r1 = _reads_of(entry, "r1", sample_id, index)
             if r1 is None:
                 print(f"[run_alignment] ERROR: sample {sample_id!r} has no r1_key")
                 return 2
             # Single-end when r2_key / r2_lane_keys are null/absent; paired otherwise.
-            r2 = _reads_of(entry, "r2", sample_id)
+            r2 = _reads_of(entry, "r2", sample_id, index)
             print(
                 f"[run_alignment] aligning sample={sample_id} group={group} "
                 f"r1={r1.name}" + (f" r2={r2.name}" if r2 else " (single-end)")
