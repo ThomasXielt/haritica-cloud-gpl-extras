@@ -17,6 +17,7 @@ Input contract
   writer is the single source of truth for control/treatment grouping):
     {"paired": bool, "strandedness": "0"|"1"|"2"|null, "gtf_key": null,
      "hisat2_index_key": "genomes/{genome_id}/{index_basename}",
+     "rna_strandness": "FR"|"RF"|"F"|"R"|"",
      "samples": [ {"sample_id": str, "group": "control"|"treatment"|"sample",
                    "r1_key": "<s3 key>"|null, "r2_key": "<s3 key>"|null,
                    "r1_lane_keys": ["<s3 key>", ...], "r2_lane_keys": [...]}, ...]}
@@ -28,6 +29,11 @@ Input contract
   (every card is its own BAM, no control/treatment). When "samples" is
   absent/empty the legacy flat-list stem-inference path is used as a
   back-compat fallback.
+  "rna_strandness" is the library's strand as the person set it (the page's
+  "Library strandedness"), passed to HISAT2 as --rna-strandness exactly as
+  the desktop does (FR / RF for paired reads, F / R single-end; empty or
+  anything else: unstranded, no flag). It was never passed, so a stranded
+  library aligned differently in the cloud than on the desktop.
 
 Output contract
 ---------------
@@ -154,16 +160,30 @@ def _upload_dir(s3, dest_bucket: str, dest_prefix: str, source: Path) -> List[st
     return uploaded
 
 
+def _strandness_args(rna_strandness: str, paired: bool) -> List[str]:
+    """HISAT2's --rna-strandness for the library's strand, the same value the
+    desktop passes: FR / RF for paired reads, F / R for single-end ones
+    (HISAT2's manual). One "Library strandedness" setting (FR / RF) serves
+    both layouts: a single-end run takes its first letter, a paired run given
+    F / R takes FR / RF. Empty or anything else: unstranded, no flag."""
+    key = (rna_strandness or "").strip().upper()
+    if key not in ("FR", "RF", "F", "R"):
+        return []
+    return ["--rna-strandness", {"F": "FR", "R": "RF"}.get(key, key) if paired else key[0]]
+
+
 def _align_one(
     index_prefix: str,
     sample: str,
     r1: Path,
     r2: Path | None,
     out_dir: Path,
+    rna_strandness: str = "",
 ) -> Path:
     """Align a single sample (paired if r2 is given, else single-end) with
     HISAT2, sort + index, and return the {sample}.bam path. samtools index
-    produces the sibling {sample}.bam.bai."""
+    produces the sibling {sample}.bam.bai. ``rna_strandness``: the library's
+    strand (see _strandness_args)."""
     sam = out_dir / f"{sample}.sam"
     bam = out_dir / f"{sample}.bam"
     hisat2_cmd = ["hisat2", "-x", index_prefix]
@@ -171,6 +191,7 @@ def _align_one(
         hisat2_cmd += ["-1", str(r1), "-2", str(r2)]
     else:
         hisat2_cmd += ["-U", str(r1)]
+    hisat2_cmd += _strandness_args(rna_strandness, paired=r2 is not None)
     hisat2_cmd += ["-S", str(sam), "-p", "8"]
     _run(hisat2_cmd)
     # CLOUD-GPL-SAMTOOLS-SORT-CLEANUP-0001: pin samtools' temp prefix to the
@@ -377,6 +398,7 @@ def main() -> int:
     # `bam_paths` feeds the optional featureCounts call; `manifest_entries`
     # records the control/treatment grouping for the stage-2 consumer.
     paired = bool(tool_params.get("paired", False))
+    rna_strandness = str(tool_params.get("rna_strandness") or "")
     bam_paths: List[Path] = []
     manifest_entries: List[dict] = []
 
@@ -450,7 +472,9 @@ def main() -> int:
                 f"[run_alignment] aligning sample={sample_id} group={group} "
                 f"r1={r1.name}" + (f" r2={r2.name}" if r2 else " (single-end)")
             )
-            bam = _align_one(index_prefix, sample_id, r1, r2, out_dir)
+            bam = _align_one(
+                index_prefix, sample_id, r1, r2, out_dir, rna_strandness=rna_strandness
+            )
             bam_paths.append(bam)
             manifest_entries.append(
                 {"sample_id": sample_id, "group": group, "bam": bam.name}
@@ -464,7 +488,9 @@ def main() -> int:
         pairs = list(zip(fastq_paths[0::2], fastq_paths[1::2]))
         for r1, r2 in pairs:
             sample = r1.stem.replace(".fastq", "").replace(".fq", "")
-            bam = _align_one(index_prefix, sample, r1, r2, out_dir)
+            bam = _align_one(
+                index_prefix, sample, r1, r2, out_dir, rna_strandness=rna_strandness
+            )
             bam_paths.append(bam)
             manifest_entries.append(
                 {"sample_id": sample, "group": "", "bam": bam.name}
@@ -473,7 +499,9 @@ def main() -> int:
         # ---- Back-compat fallback: flat list, single-end ----
         for r1 in fastq_paths:
             sample = r1.stem.replace(".fastq", "").replace(".fq", "")
-            bam = _align_one(index_prefix, sample, r1, None, out_dir)
+            bam = _align_one(
+                index_prefix, sample, r1, None, out_dir, rna_strandness=rna_strandness
+            )
             bam_paths.append(bam)
             manifest_entries.append(
                 {"sample_id": sample, "group": "", "bam": bam.name}
