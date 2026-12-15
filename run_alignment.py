@@ -40,7 +40,11 @@ Output contract
 - {sample_id}.bam + {sample_id}.bam.bai for every sample.
 - manifest.json (JSON array): [{"sample_id", "group", "bam"}, ...] —
   the stage-2 consumer assigns BAMs to control/treatment by `group`,
-  never by sort order.
+  never by sort order. Each entry also says what aligned it, for the run's
+  Methods: "aligner" ("hisat2"), "aligner_version" (from `hisat2 --version`,
+  null when it can't be read), "index" (the index prefix's folder and name),
+  "paired", and "rna_strandness" (the --rna-strandness value passed, "" for
+  none).
 - _COMPLETE marker — written LAST, after the manifest.
 
 License: GPL-3.0-or-later (this wrapper aggregates GPL-3 binaries —
@@ -170,6 +174,30 @@ def _strandness_args(rna_strandness: str, paired: bool) -> List[str]:
     if key not in ("FR", "RF", "F", "R"):
         return []
     return ["--rna-strandness", {"F": "FR", "R": "RF"}.get(key, key) if paired else key[0]]
+
+
+def _hisat2_version() -> str | None:
+    """HISAT2's version number from `hisat2 --version` ("2.2.1"), or None when
+    it can't be read: the Methods never guess one."""
+    try:
+        out = subprocess.run(
+            ["hisat2", "--version"], capture_output=True, text=True, timeout=30
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"version\s+(\S+)", (out.stdout or "") + (out.stderr or ""))
+    return match.group(1) if match else None
+
+
+def _index_name(index_key: str, index_prefix: str) -> str:
+    """The index as the Methods name it: a catalog genome's id with its prefix
+    ("GRCz12/genome"; the id alone when they're the same), else the prefix of
+    the person's own index."""
+    base = Path(index_prefix).name
+    parts = [p for p in (index_key or "").split("/") if p]
+    if len(parts) >= 2 and parts[0] == "genomes":
+        return parts[1] if parts[1] == base else f"{parts[1]}/{base}"
+    return base
 
 
 def _align_one(
@@ -400,6 +428,17 @@ def main() -> int:
     paired = bool(tool_params.get("paired", False))
     rna_strandness = str(tool_params.get("rna_strandness") or "")
     bam_paths: List[Path] = []
+    # What aligned each sample, said in its manifest entry for the run's Methods.
+    aligned_by = {"aligner": "hisat2", "aligner_version": _hisat2_version()}
+
+    def _said(r2: Path | None) -> dict:
+        args = _strandness_args(rna_strandness, paired=r2 is not None)
+        return {
+            **aligned_by,
+            "index": _index_name(index_key, index_prefix),
+            "paired": r2 is not None,
+            "rna_strandness": args[1] if args else "",
+        }
     manifest_entries: List[dict] = []
 
     samples = tool_params.get("samples") or []
@@ -477,7 +516,7 @@ def main() -> int:
             )
             bam_paths.append(bam)
             manifest_entries.append(
-                {"sample_id": sample_id, "group": group, "bam": bam.name}
+                {"sample_id": sample_id, "group": group, "bam": bam.name, **_said(r2)}
             )
     elif paired:
         # ---- Back-compat fallback: flat list, pair adjacent files ----
@@ -493,7 +532,7 @@ def main() -> int:
             )
             bam_paths.append(bam)
             manifest_entries.append(
-                {"sample_id": sample, "group": "", "bam": bam.name}
+                {"sample_id": sample, "group": "", "bam": bam.name, **_said(r2)}
             )
     else:
         # ---- Back-compat fallback: flat list, single-end ----
@@ -504,7 +543,7 @@ def main() -> int:
             )
             bam_paths.append(bam)
             manifest_entries.append(
-                {"sample_id": sample, "group": "", "bam": bam.name}
+                {"sample_id": sample, "group": "", "bam": bam.name, **_said(None)}
             )
 
     # ----- Optional featureCounts -----
