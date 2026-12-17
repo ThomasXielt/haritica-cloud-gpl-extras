@@ -45,6 +45,11 @@ Output contract
   null when it can't be read), "index" (the index prefix's folder and name),
   "paired", and "rna_strandness" (the --rna-strandness value passed, "" for
   none).
+- _progress.json — the stage's progress while it runs: {"phase": "running",
+  "units": {"done", "total", "noun": "samples"}, "heartbeat_at": <Unix
+  seconds>}, written at the start and then every 10 s (never more often)
+  until just before the marker, so the app can show "2 of 4 samples" and
+  that the stage is alive. Stage 2 never reads it.
 - _COMPLETE marker — written LAST, after the manifest.
 
 License: GPL-3.0-or-later (this wrapper aggregates GPL-3 binaries —
@@ -62,6 +67,8 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Dict, Iterable, List
 from urllib.parse import urlparse
@@ -162,6 +169,103 @@ def _upload_dir(s3, dest_bucket: str, dest_prefix: str, source: Path) -> List[st
         s3.upload_file(str(path), dest_bucket, key)
         uploaded.append(key)
     return uploaded
+
+
+#: The stage's progress, beside its outputs (see "Output contract").
+STATUS_NAME = "_progress.json"
+STATUS_INTERVAL_S = 10.0
+#: The status file's own S3 client gives up fast and never retries (a missed write is harmless:
+#: the next comes STATUS_INTERVAL_S later), so one write takes at most about
+#: STATUS_CONNECT_TIMEOUT_S + STATUS_READ_TIMEOUT_S, and stop() (which waits STATUS_STOP_WAIT_S)
+#: always returns after the last write: the _COMPLETE marker stays the last S3 write.
+STATUS_CONNECT_TIMEOUT_S = 2
+STATUS_READ_TIMEOUT_S = 3
+STATUS_STOP_WAIT_S = 15.0
+
+
+def _status_client():
+    """The status file's S3 client: short timeouts, no retries (see STATUS_STOP_WAIT_S)."""
+    from botocore.config import Config
+
+    return boto3.client(
+        "s3",
+        config=Config(
+            connect_timeout=STATUS_CONNECT_TIMEOUT_S,
+            read_timeout=STATUS_READ_TIMEOUT_S,
+            retries={"max_attempts": 1, "mode": "standard"},
+        ),
+    )
+
+
+class _Status:
+    """Samples aligned so far, written to {out_prefix}/_progress.json at the start and then
+    every STATUS_INTERVAL_S from a thread (at most one write per interval), so the app can count
+    them and see the stage is alive. A failed write is logged once and never stops the run.
+    Without a client (``s3`` None) it writes nothing: a no-op writer."""
+
+    def __init__(self, s3, bucket: str, prefix: str, total: int):
+        self._s3 = s3
+        self._bucket = bucket
+        self._key = f"{prefix.rstrip('/')}/{STATUS_NAME}"
+        self._total = max(0, int(total))
+        self._done = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._warned = False
+        self._thread = threading.Thread(target=self._loop, name="status", daemon=True)
+
+    def start(self) -> None:
+        if self._s3 is None:
+            return
+        self._write()
+        self._thread.start()
+
+    def sample_done(self) -> None:
+        with self._lock:
+            self._done = min(self._total, self._done + 1)
+
+    def stop(self) -> None:
+        """No write after this returns: the thread ends, and a write in flight is bounded by the
+        status client's timeouts, well inside STATUS_STOP_WAIT_S."""
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=STATUS_STOP_WAIT_S)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(STATUS_INTERVAL_S):
+            self._write()
+
+    def _write(self) -> None:
+        if self._total <= 0:
+            return
+        with self._lock:
+            done = self._done
+        body = {
+            "phase": "running",
+            "units": {"done": done, "total": self._total, "noun": "samples"},
+            "heartbeat_at": round(time.time(), 3),
+        }
+        try:
+            self._s3.put_object(
+                Bucket=self._bucket, Key=self._key, Body=json.dumps(body).encode("utf-8")
+            )
+        except Exception as e:  # noqa: BLE001 - progress never stops the alignment
+            if not self._warned:
+                self._warned = True
+                print(f"[run_alignment] WARN: status write failed: {e}", flush=True)
+
+
+def _start_status(bucket: str, prefix: str, total: int) -> _Status:
+    """The stage's status writer, started. If its S3 client can't be made, it is logged once and
+    a no-op writer is used: the progress file never stops the alignment."""
+    try:
+        s3 = _status_client()
+    except Exception as e:  # noqa: BLE001 - progress never stops the alignment
+        print(f"[run_alignment] WARN: no status file (its S3 client failed: {e})", flush=True)
+        s3 = None
+    status = _Status(s3, bucket, prefix, total)
+    status.start()
+    return status
 
 
 def _strandness_args(rna_strandness: str, paired: bool) -> List[str]:
@@ -349,6 +453,12 @@ def main() -> int:
 
     s3 = boto3.client("s3")
 
+    # ----- Progress: samples aligned, every 10 s (_progress.json) -----
+    _n_samples = len(tool_params.get("samples") or []) or (
+        len([k for k in input_keys if k]) // (2 if tool_params.get("paired") else 1)
+    )
+    status = _start_status(out_bucket, out_prefix, _n_samples)
+
     # ----- Download FASTQ files -----
     local_of = _download_keys(s3, input_bucket, input_keys, fastq_dir)
     fastq_paths = [local_of[k] for k in input_keys if k]
@@ -518,6 +628,7 @@ def main() -> int:
             manifest_entries.append(
                 {"sample_id": sample_id, "group": group, "bam": bam.name, **_said(r2)}
             )
+            status.sample_done()
     elif paired:
         # ---- Back-compat fallback: flat list, pair adjacent files ----
         # [r1_a, r2_a, r1_b, r2_b, ...] — used only when `samples` is absent.
@@ -534,6 +645,7 @@ def main() -> int:
             manifest_entries.append(
                 {"sample_id": sample, "group": "", "bam": bam.name, **_said(r2)}
             )
+            status.sample_done()
     else:
         # ---- Back-compat fallback: flat list, single-end ----
         for r1 in fastq_paths:
@@ -545,6 +657,7 @@ def main() -> int:
             manifest_entries.append(
                 {"sample_id": sample, "group": "", "bam": bam.name, **_said(None)}
             )
+            status.sample_done()
 
     # ----- Optional featureCounts -----
     gtf_key = tool_params.get("gtf_key")
@@ -580,6 +693,7 @@ def main() -> int:
     print(f"[run_alignment] uploaded {len(uploaded)} output objects under s3://{out_bucket}/{out_prefix}")
 
     # ----- Write _COMPLETE marker LAST (the very last S3 write) -----
+    status.stop()
     marker_key = f"{out_prefix.rstrip('/')}/_COMPLETE"
     s3.put_object(Bucket=out_bucket, Key=marker_key, Body=b"")
     print(f"[run_alignment] wrote completion marker s3://{out_bucket}/{marker_key}")
